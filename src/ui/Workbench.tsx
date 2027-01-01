@@ -1,26 +1,50 @@
-import { lazy, Suspense, useEffect, useState, useLayoutEffect } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowLeft,
   ArrowRight,
   Lightbulb,
   RotateCcw,
+  Undo2,
   Play,
   ListOrdered,
 } from "lucide-react";
 import type { Lab } from "../content";
-import { useSession, fitsSource, type Role, type Progress } from "../session";
+import {
+  useSession,
+  fitsSource,
+  sourceByteLength,
+  SOURCE_LIMIT_BYTES,
+  prefersPlainText,
+  savePlainText,
+  roles,
+  type Role,
+  type Progress,
+} from "../session";
 import {
   diagnose,
   replay,
   checkTest,
+  hasInvalidExpected,
   suite,
   review,
+  formatAtPath,
   type CaseResult,
+  type TestComparison,
 } from "../grading/roles";
 import type { Action, State } from "../runner/engine";
 import { Tabs, Count, Diff, next, title, link } from "./App";
 import { Simulation, Evidence, actionLabel } from "./Simulation";
 import { Steps } from "./Steps";
+import { undoLastEvent } from "./undoTrace";
+import type { DraftSelection } from "./Editor";
 import s from "./App.module.css";
 const Editor = lazy(() => import("./Editor"));
 const headings = {
@@ -39,7 +63,7 @@ const instructions = {
   reviewer:
     "Run the patch against the test cases. Find a failing case to request changes or pass the full suite to approve.",
 };
-type Verdict = { passed: boolean; message: string };
+type Verdict = { passed: boolean; message: string; comparison?: TestComparison };
 export function Workbench({
   lab,
   role,
@@ -64,26 +88,88 @@ export function Workbench({
   } = useSession(lab, role);
   const [rows, setRows] = useState<State[]>([]),
     [results, setResults] = useState<CaseResult[]>([]);
-  const [draft, setDraft] = useState(false),
-    [plain, setPlain] = useState(false),
+  const [plain, setPlain] = useState(prefersPlainText),
     [show, setShow] = useState(false);
   const [outcome, setOutcome] = useState<Verdict>(),
     [fixture, setFixture] = useState("");
   const [retry, setRetry] = useState<() => void>();
+  const [expectedInvalid, setExpectedInvalid] = useState(false),
+    [expectedFocusTick, setExpectedFocusTick] = useState(0);
+  const expectedInputRef = useRef<HTMLInputElement>(null);
+  const expectedErrorId = useId();
+  const [storageNotice, setStorageNotice] = useState<string>();
+  const announcedSessionOnly = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const focusOriginRef = useRef<Element | null>(null);
+  const pendingSelectionRef = useRef<DraftSelection | null>(null);
+  const captureSelectionRef = useRef<(() => DraftSelection | null) | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    if (!plain || !pendingSelectionRef.current || !textareaRef.current) return;
+    const el = textareaRef.current;
+    const { anchor, head } = pendingSelectionRef.current;
+    pendingSelectionRef.current = null;
+    focusOriginRef.current = null;
+    el.focus();
+    el.setSelectionRange(
+      Math.min(anchor, head),
+      Math.max(anchor, head),
+      anchor > head ? "backward" : "forward",
+    );
+  }, [plain]);
+  function toggleEditorMode() {
+    focusOriginRef.current = document.activeElement;
+    if (plain) {
+      const el = textareaRef.current;
+      pendingSelectionRef.current = el
+        ? el.selectionDirection === "backward"
+          ? { anchor: el.selectionEnd, head: el.selectionStart }
+          : { anchor: el.selectionStart, head: el.selectionEnd }
+        : null;
+    } else {
+      if (captureSelectionRef.current) {
+        pendingSelectionRef.current = captureSelectionRef.current();
+        captureSelectionRef.current = null;
+      }
+    }
+    setPlain(!plain);
+    savePlainText(!plain);
+  }
+  useEffect(() => {
+    if (status === "session-only") {
+      if (!announcedSessionOnly.current) {
+        announcedSessionOnly.current = true;
+        setStorageNotice("Session only · Storage unavailable");
+      }
+    } else if (status === "saved") {
+      announcedSessionOnly.current = false;
+      setStorageNotice(undefined);
+    }
+  }, [status]);
   const trace = p.traces[role],
     hints = p.hints[role],
     remaining = next(p);
   const patch = lab.candidates.find((c) => c.id === p.candidate)!;
   const decision = p.reviews[p.candidate];
+  const totalPatches = lab.candidates.length;
+  const reviewedCount = lab.candidates.filter(
+    (c) => p.reviews[c.id]?.passed,
+  ).length;
+  const remainingCount = totalPatches - reviewedCount;
+
   const example = lab.fixtures.find((f) => f.id === lab.example)!.actions;
   const isReview = role === "reviewer",
     isDev = role === "developer",
-    isTest = role === "tester";
+    isTest = role === "tester",
+    draft = isDev && !!p.draftPreview;
   const variant = isReview ? patch.title : draft ? "Draft" : "Original";
   const source = isReview ? patch.source : draft ? p.source : lab.original;
+  const restoringReview = isReview && trace.length > 0 && !rows.length;
   function clear() {
     setOutcome(undefined);
     setRetry(undefined);
+    setExpectedInvalid(false);
   }
   function edit(change: Partial<Progress>) {
     clear();
@@ -107,11 +193,12 @@ export function Workbench({
     useDraft = draft,
     candidate = patch,
     restore = false,
+    afterReplay?: () => void,
   ) {
     const current = isReview
       ? candidate.source
       : useDraft
-        ? p.source
+        ? snapshot().progress.source
         : lab.original;
     return execute(async () => {
       const snapshots = await operate(
@@ -120,6 +207,7 @@ export function Workbench({
           ? undefined
           : () => ({
               traces: { ...p.traces, [role]: actions },
+              ...(isDev ? { draftPreview: useDraft || undefined } : {}),
               ...(role === "detective" && p.event > actions.length
                 ? { event: 0 }
                 : {}),
@@ -127,9 +215,37 @@ export function Workbench({
       );
       if (snapshots) {
         setRows(snapshots);
-        setDraft(useDraft);
+        afterReplay?.();
       }
     });
+  }
+  function handleUndoLastEvent() {
+    if (busy || role !== "detective" || !trace.length) return;
+    const undone = undoLastEvent(trace, p.event);
+    const notice = undone.trace.length
+      ? undone.clearedEvent
+        ? "Removed the last event and cleared your selected event because it is no longer in the trace."
+        : undefined
+      : undone.clearedEvent
+        ? "Removed the only event and cleared your selected event."
+        : "Removed the only event.";
+    if (!undone.trace.length) {
+      stop();
+      setRows([]);
+      edit({
+        traces: { ...p.traces, detective: [] },
+        ...(undone.clearedEvent ? { event: 0 } : {}),
+      });
+      if (notice) setOutcome({ passed: false, message: notice });
+      return;
+    }
+    void play(
+      undone.trace,
+      false,
+      patch,
+      false,
+      notice ? () => setOutcome({ passed: false, message: notice }) : undefined,
+    );
   }
   // Library and debrief read storage during render, before session cleanup.
   useLayoutEffect(() => {
@@ -141,23 +257,26 @@ export function Workbench({
   }, [snapshot, update]);
   useEffect(() => {
     // Reconstructing a saved preview must not send a second cross-tab edit.
-    if (trace.length) void play(trace, false, patch, true);
+    // Read the snapshot because a pending conflict replaces the first render.
+    const { traces, draftPreview, candidate } = snapshot().progress;
+    const saved = lab.candidates.find((c) => c.id === candidate)!;
+    if (traces[role].length)
+      void play(traces[role], isDev && !!draftPreview, saved, true);
   }, []);
+  useEffect(() => {
+    if (expectedInvalid) expectedInputRef.current?.focus();
+  }, [expectedInvalid, expectedFocusTick]);
   function changeSource(value: string) {
     if (!fitsSource(value))
       return report("Draft exceeds the 16 KiB limit. Shorten your change.");
     if (p.source === value) return;
     edit({ source: value });
-    if (draft) {
-      setDraft(false);
-      setRows([]);
-    }
+    if (draft) setRows([]);
   }
   function resetView() {
     setRows([]);
     setResults([]);
     setShow(false);
-    setDraft(false);
     clear();
   }
   function openDebriefIfReady() {
@@ -166,8 +285,18 @@ export function Workbench({
       location.hash = link(lab, "debrief");
   }
   function finish(v: Verdict, completed = v.passed) {
-    setOutcome(v);
-    if (completed && !p.earned[role]) openDebriefIfReady();
+    if (!completed || p.earned[role]) return setOutcome(v);
+    // This check changed progress, so p is already out of date here.
+    const { progress, status } = snapshot(),
+      upcoming = next(progress);
+    let { message } = v;
+    if (upcoming || status === "conflict")
+      message += ` Roles complete: ${roles.filter((r) => progress.earned[r]).length} of 4.`;
+    // A conflict hides the Continue link until the learner resolves it.
+    if (upcoming && status !== "conflict")
+      message += ` Continue to ${title(upcoming)}.`;
+    setOutcome({ ...v, message });
+    openDebriefIfReady();
   }
   function resolveConflict(choice: "reload" | "keep") {
     if (choice === "reload") resetView();
@@ -211,7 +340,15 @@ export function Workbench({
               : { earned: { ...p.earned, detective: true } }
             : {},
       );
-      if (verdict) finish(verdict);
+      if (verdict) {
+        if (isTest && !verdict.passed && hasInvalidExpected(lab, p.test)) {
+          setExpectedInvalid(true);
+          setExpectedFocusTick((n) => n + 1);
+        } else {
+          setExpectedInvalid(false);
+        }
+        finish(verdict);
+      }
     });
   }
   function runSuite() {
@@ -221,6 +358,7 @@ export function Workbench({
     if (isDev && snapshot().status === "saving") update({});
     const code = isDev ? p.source : source;
     void execute(async () => {
+      setResults([]);
       const cases = await operate(
         (_, signal) =>
           suite(
@@ -238,12 +376,16 @@ export function Workbench({
       if (!cases) return;
       setResults(cases);
       if (isDev) {
+        const passedCount = cases.filter((r) => r.passed).length;
+        const totalCount = cases.length;
         const passed = cases.every((r) => r.passed);
+        const summary = `${passedCount} of ${totalCount} checks passed.`;
+
         finish({
           passed,
           message: passed
-            ? "Every check passed."
-            : "Some checks failed. Inspect the first mismatch below.",
+            ? `Every check passed. ${summary}`
+            : `Some checks failed. ${summary} Inspect the first mismatch below.`,
         });
       }
     });
@@ -284,6 +426,12 @@ export function Workbench({
         <Count p={p} />
       </div>
       <p className={s.report}>{lab.report}</p>
+      <p className={s.meta}>
+        <span>Revision {lab.revision}</span>
+        <a href={`https://github.com/D1VYOM/BreakLab/tree/main/labs/${lab.id}`}>
+          View lab source
+        </a>
+      </p>
       <nav className={s.jump} aria-label="Jump to">
         {["App", "Task", "Evidence"].map((t) => (
           <button key={t} onClick={() => jump(t)}>
@@ -310,13 +458,21 @@ export function Workbench({
               </h2>
               <span className={s.badge}>{variant}</span>
             </div>
-            <Simulation
-              lab={lab}
-              actions={trace}
-              busy={busy}
-              state={rows.at(-1) ?? lab.view.initial}
-              play={(a) => void play(a)}
-            />
+            {restoringReview ? (
+              <p role="status">
+                {busy
+                  ? "Restoring steps for " + variant + "…"
+                  : "Replay steps to restore the simulation for " + variant + "."}
+              </p>
+            ) : (
+              <Simulation
+                lab={lab}
+                actions={trace}
+                busy={busy}
+                state={rows.at(-1) ?? lab.view.initial}
+                play={(a) => void play(a)}
+              />
+            )}
             {(isDev || isReview) && (
               <button disabled={busy} onClick={() => void play(example)}>
                 Load example
@@ -387,6 +543,9 @@ export function Workbench({
                   edit={(test) => edit({ test })}
                   copy={trace.length ? trace : p.traces.detective}
                   example={example}
+                  expectedInputRef={expectedInputRef}
+                  expectedInvalid={expectedInvalid}
+                  expectedErrorId={expectedErrorId}
                 />
               )}
               {isReview && (
@@ -413,6 +572,13 @@ export function Workbench({
                       ))}
                     </select>
                   </label>
+                  <p>
+                    <small>
+                      {reviewedCount} of {totalPatches} patches reviewed ·{" "}
+                      {remainingCount} remaining
+                    </small>
+                  </p>
+
                   <Diff lab={lab} source={source} />
                   <label>
                     Test case
@@ -506,20 +672,32 @@ export function Workbench({
                   <ArrowRight />
                 </button>
                 {isDev && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void play(trace.length ? trace : example, true)
-                    }
-                  >
-                    Try draft
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void play(trace.length ? trace : example, true)
+                      }
+                    >
+                      Try draft
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void play(trace.length ? trace : example, false)
+                      }
+                    >
+                      Try original
+                    </button>
+                  </>
                 )}
                 {hints < 3 && (
                   <button
                     className={s.hint}
                     type="button"
+                    aria-label={`Reveal hint ${hints + 1} of 3`}
                     disabled={busy}
                     onClick={revealHint}
                   >
@@ -530,14 +708,41 @@ export function Workbench({
               </div>
             </form>
 
-            <div role="status">
+            <div role="status" aria-atomic="false">
               {busy
                 ? "Running JavaScript in isolation…"
                 : outcome && (
-                    <p className={outcome.passed ? s.pass : s.error}>
-                      {outcome.message}
-                    </p>
+                    <>
+                      <p
+                        id={expectedInvalid ? expectedErrorId : undefined}
+                        className={outcome.passed ? s.pass : s.error}
+                      >
+                        {outcome.message}
+                      </p>
+                      {isTest && outcome.comparison && (
+                        <div
+                          className={s.ticket}
+                          role="region"
+                          aria-label="Final value comparison"
+                        >
+                          <strong>Final value comparison</strong>
+                          <div>
+                            <span>Expected</span>
+                            <b>{outcome.comparison.expected}</b>
+                          </div>
+                          <div>
+                            <span>Original</span>
+                            <b>{outcome.comparison.original}</b>
+                          </div>
+                          <div>
+                            <span>Reference</span>
+                            <b>{outcome.comparison.reference}</b>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
+              {storageNotice && <p>{storageNotice}</p>}
             </div>
             {busy && (
               <button
@@ -571,14 +776,19 @@ export function Workbench({
                   stale={results.length > 0 && results[0].source !== p.source}
                 />
                 <div className={s.bar}>
-                  <small>Escape then Tab to leave the editor.</small>
-                  <button onClick={() => setPlain(!plain)}>
+                  <small>
+                    Escape then Tab to leave the editor. Draft size:{" "}
+                    {sourceByteLength(p.source)} / {SOURCE_LIMIT_BYTES} bytes
+                    (16 KiB limit).
+                  </small>
+                  <button onClick={toggleEditorMode}>
                     {plain ? "Code editor" : "Plain text"}
                   </button>
                 </div>
                 <div className={s.editor}>
                   {plain ? (
                     <textarea
+                      ref={textareaRef}
                       spellCheck={false}
                       aria-label="JavaScript draft"
                       rows={14}
@@ -593,6 +803,9 @@ export function Workbench({
                         onLimit={() =>
                           report("Draft exceeds the 16 KiB limit.")
                         }
+                        selectionRef={pendingSelectionRef}
+                        captureSelectionRef={captureSelectionRef}
+                        focusOriginRef={focusOriginRef}
                       />
                     </Suspense>
                   )}
@@ -635,21 +848,42 @@ export function Workbench({
               <ListOrdered /> Evidence · {trace.length}{" "}
               {trace.length === 1 ? "event" : "events"}
             </h2>
-            <button
-              onClick={() => {
-                stop();
-                setRows([]);
-                edit({
-                  traces: { ...p.traces, [role]: [] },
-                  ...(role === "detective" ? { event: 0 } : {}),
-                });
-              }}
-            >
-              <RotateCcw />
-              Restart simulation
-            </button>
+            <div className={s.actions}>
+              {role === "detective" && (
+                <button
+                  type="button"
+                  disabled={busy || trace.length === 0}
+                  onClick={handleUndoLastEvent}
+                  title={
+                    p.event > 0 && p.event === trace.length
+                      ? "Removes the last event and clears your selected event"
+                      : "Removes the last event and replays the remaining steps"
+                  }
+                >
+                  <Undo2 />
+                  Undo last event
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  stop();
+                  setRows([]);
+                  edit({
+                    traces: { ...p.traces, [role]: [] },
+                    ...(role === "detective" ? { event: 0 } : {}),
+                  });
+                }}
+              >
+                <RotateCcw />
+                Restart simulation
+              </button>
+            </div>
           </div>
-          <Evidence lab={lab} actions={trace} rows={rows} />
+          {restoringReview ? (
+            <p>Events will appear when the selected patch finishes replaying.</p>
+          ) : (
+            <Evidence lab={lab} actions={trace} rows={rows} />
+          )}
         </section>
       </div>
       <div className={s.bar}>
@@ -688,6 +922,28 @@ export function Workbench({
     </>
   );
 }
+// Only a panel that scrolls sideways needs a tab stop and a name.
+function Snapshots({ label, text }: { label: string; text: string }) {
+  const ref = useRef<HTMLPreElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    const measure = () => setScrolls(el.scrollWidth > el.clientWidth);
+    measure();
+    // Also reports the first size when the closed result is opened.
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text]);
+  return (
+    <pre
+      ref={ref}
+      {...(scrolls && { tabIndex: 0, role: "group", "aria-label": label })}
+    >
+      {text}
+    </pre>
+  );
+}
 function Results({ cases, stale }: { cases: CaseResult[]; stale?: boolean }) {
   return (
     <>
@@ -696,13 +952,19 @@ function Results({ cases, stale }: { cases: CaseResult[]; stale?: boolean }) {
         <details key={c.id}>
           <summary>
             {c.passed ? "Pass" : "Fail"} · {c.title} · Step {c.step}
+            {!c.passed && c.diff
+              ? ` · ${c.diff} (actual: ${formatAtPath(c.actual, c.diff)}, expected: ${formatAtPath(c.expected, c.diff)})`
+              : ""}
           </summary>
-          <pre>
-            Actual{"\n"}
-            {JSON.stringify(c.actual, null, 2)}
-            {"\n"}Expected{"\n"}
-            {JSON.stringify(c.expected, null, 2)}
-          </pre>
+          <Snapshots
+            label={"Actual and expected state · " + c.title}
+            text={
+              "Actual\n" +
+              JSON.stringify(c.actual, null, 2) +
+              "\nExpected\n" +
+              JSON.stringify(c.expected, null, 2)
+            }
+          />
         </details>
       ))}
     </>

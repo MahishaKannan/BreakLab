@@ -10,12 +10,16 @@ const event: AssignmentEvent = {
   issue: { number: 23 },
   comment: { body: "/assign", user: { login: "learner", type: "User" } },
 };
+
 const open = {
   state: "open",
   labels: [{ name: "self-assign" }],
   assignees: [],
 };
-const starLine = "Also, A star on this repository would be appreciated!";
+
+const replyFooter =
+  "Please join the [BreakLab WhatsApp discussion group](https://chat.whatsapp.com/J1kCN1IrLVi64zhe4EKOyc) for project updates and support.\n\n" +
+  "Also, A star on this repository would be appreciated!";
 
 function setup() {
   return {
@@ -27,19 +31,66 @@ function setup() {
   };
 }
 
-describe("/assign", () => {
-  it.each(["/assign @other", "Please /assign", "/Assign", "/assign\nthanks"])(
-    "ignores %s",
+describe("standalone assignment commands", () => {
+  it.each([" /assign", "\t/assign", "/assign\n", " \t/assign \r\n"])(
+    "accepts %j as /assign",
     async (body) => {
       const api = setup();
       await handleAssignment(
         { ...event, comment: { ...event.comment, body } },
         api,
       );
-      expect(api.getIssue).not.toHaveBeenCalled();
+      expect(api.listAssigned).toHaveBeenCalledExactlyOnceWith("learner", 1);
+      expect(api.assign).toHaveBeenCalledExactlyOnceWith(23, "learner");
+      expect(api.unassign).not.toHaveBeenCalled();
     },
   );
 
+  it.each([" /unassign", "\t/unassign", "/unassign\n", " \t/unassign \r\n"])(
+    "accepts %j as /unassign",
+    async (body) => {
+      const api = setup();
+      api.getIssue.mockResolvedValue({
+        ...open,
+        assignees: [{ login: "learner" }],
+      });
+      await handleAssignment(
+        { ...event, comment: { ...event.comment, body } },
+        api,
+      );
+      expect(api.unassign).toHaveBeenCalledExactlyOnceWith(23, "learner");
+      expect(api.assign).not.toHaveBeenCalled();
+      expect(api.listAssigned).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "/assign @other",
+    "Please /assign",
+    "/Assign",
+    "/assign\nthanks",
+    "`/assign`",
+    "`/unassign`",
+    "/assign\n/unassign",
+    "/unassign /assign",
+    "/unassign @other",
+    "Please /unassign",
+    "/Unassign",
+    "/unassign\nthanks",
+    " \t\n",
+  ])("ignores %j without making API calls", async (body) => {
+    const api = setup();
+    await handleAssignment(
+      { ...event, comment: { ...event.comment, body } },
+      api,
+    );
+    for (const method of Object.values(api)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("/assign", () => {
   it("ignores edited comments, pull requests and bots", async () => {
     const api = setup();
     await handleAssignment({ ...event, action: "edited" }, api);
@@ -65,8 +116,30 @@ describe("/assign", () => {
     api.getIssue.mockResolvedValue(issue);
     await handleAssignment(event, api);
     expect(api.assign).not.toHaveBeenCalled();
-    expect(api.reply.mock.calls[0][1].split("\n").at(-1)).toBe(starLine);
+    expect(api.reply).toHaveBeenCalledExactlyOnceWith(
+      23,
+      expect.stringContaining("\n\n" + replyFooter),
+    );
   });
+
+  it.each(["learner", "LeArNeR"])(
+    "skips slot lookup and writes when %s repeats /assign",
+    async (login) => {
+      const api = setup();
+      api.getIssue.mockResolvedValue({
+        ...open,
+        assignees: [{ login }],
+      });
+      await handleAssignment(event, api);
+      expect(api.reply).toHaveBeenCalledExactlyOnceWith(
+        23,
+        "You’re already assigned to this issue.\n\n" + replyFooter,
+      );
+      expect(api.listAssigned).not.toHaveBeenCalled();
+      expect(api.assign).not.toHaveBeenCalled();
+      expect(api.unassign).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the existing assignee when someone else requests the issue", async () => {
     const api = setup();
@@ -78,7 +151,7 @@ describe("/assign", () => {
     expect(api.assign).not.toHaveBeenCalled();
     expect(api.reply).toHaveBeenCalledExactlyOnceWith(
       23,
-      "This issue already has an assignee.\n\n" + starLine,
+      "This issue already has an assignee.\n\n" + replyFooter,
     );
   });
 
@@ -95,7 +168,7 @@ describe("/assign", () => {
     expect(api.reply).toHaveBeenCalledWith(
       23,
       "Assigned to @learner. Please share your approach here before opening a PR.\n\n" +
-        starLine,
+        replyFooter,
     );
   });
 
@@ -111,7 +184,7 @@ describe("/assign", () => {
     expect(api.reply).toHaveBeenCalledWith(
       23,
       "You already have 3 or more open issues assigned (#10, #20, #30). Finish an issue or use `/unassign` on one of your issues before claiming another.\n\n" +
-        starLine,
+        replyFooter,
     );
   });
 
@@ -137,7 +210,74 @@ describe("/assign", () => {
     expect(api.reply).toHaveBeenCalledWith(
       23,
       "GitHub could not assign you to this issue. Please ask a maintainer for help.\n\n" +
-        starLine,
+        replyFooter,
+    );
+  });
+
+  // Regression test 1: Issue gets closed during slot counting.
+  it("does not assign an issue that gets closed during slot counting", async () => {
+    const api = setup();
+
+    api.getIssue
+      .mockResolvedValueOnce(open)
+      .mockResolvedValueOnce({
+        ...open,
+        state: "closed",
+      });
+
+    await handleAssignment(event, api);
+
+    expect(api.getIssue).toHaveBeenCalledTimes(2);
+    expect(api.assign).not.toHaveBeenCalled();
+
+    expect(api.reply).toHaveBeenCalledExactlyOnceWith(
+      23,
+      "This issue is closed.\n\n" + replyFooter,
+    );
+  });
+
+  // Regression test 2: Another user gets assigned during slot counting.
+  it("does not assign an issue that gets assigned during slot counting", async () => {
+    const api = setup();
+
+    api.getIssue
+      .mockResolvedValueOnce(open)
+      .mockResolvedValueOnce({
+        ...open,
+        assignees: [{ login: "another" }],
+      });
+
+    await handleAssignment(event, api);
+
+    expect(api.getIssue).toHaveBeenCalledTimes(2);
+    expect(api.assign).not.toHaveBeenCalled();
+
+    expect(api.reply).toHaveBeenCalledExactlyOnceWith(
+      23,
+      "This issue already has an assignee.\n\n" + replyFooter,
+    );
+  });
+
+  // Regression test 3: Maintainer removes the self-assign label.
+  it("does not assign an issue when self-assign label is removed during slot counting", async () => {
+    const api = setup();
+
+    api.getIssue
+      .mockResolvedValueOnce(open)
+      .mockResolvedValueOnce({
+        ...open,
+        labels: [],
+      });
+
+    await handleAssignment(event, api);
+
+    expect(api.getIssue).toHaveBeenCalledTimes(2);
+    expect(api.assign).not.toHaveBeenCalled();
+
+    expect(api.reply).toHaveBeenCalledExactlyOnceWith(
+      23,
+      "A maintainer needs to assign this issue. Look for the `self-assign` label to claim another issue.\n\n" +
+        replyFooter,
     );
   });
 });
@@ -147,6 +287,7 @@ describe("/unassign", () => {
     ...event,
     comment: { ...event.comment, body: "/unassign" },
   };
+
   const shared = {
     ...open,
     labels: [],
@@ -175,8 +316,10 @@ describe("/unassign", () => {
       }),
     );
     const reply = JSON.parse(fetchMock.mock.calls[2][1].body).body;
-    expect(reply).toContain("Your assignment slot is now free.");
-    expect(reply.split("\n").at(-1)).toBe(starLine);
+    expect(reply).toBe(
+      "You’re no longer assigned to this issue. Your assignment slot is now free.\n\n" +
+        replyFooter,
+    );
   });
 
   it.each([
@@ -220,5 +363,80 @@ describe("/unassign", () => {
     expect(JSON.parse(fetchMock.mock.calls[2][1].body).body).toContain(
       "could not unassign",
     );
+  });
+});
+
+describe("GitHub adapter for /assign", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const repo = "https://api.github.com/repos/d1vyom/BreakLab";
+
+  const assigned = (page: number) =>
+    repo + "/issues?state=open&assignee=learner&page=" + page + "&per_page=100";
+
+  const sent = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.map(([url, init]) => [
+      init.method,
+      url,
+      init.body && JSON.parse(init.body),
+    ]);
+
+  it("pages through assigned items, assigns, then confirms in a comment", async () => {
+    const pulls = Array.from({ length: 100 }, (_, i) => ({
+      number: i + 100,
+      pull_request: {},
+    }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(open))
+      .mockResolvedValueOnce(Response.json(pulls))
+      .mockResolvedValueOnce(Response.json([{ number: 10 }]))
+      .mockResolvedValueOnce(Response.json(open))
+      .mockResolvedValueOnce(
+        Response.json(
+          { ...open, assignees: [{ login: "learner" }] },
+          { status: 201 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json({}, { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await handleAssignment(event, githubApi("d1vyom/BreakLab", "test-token"));
+
+    expect(sent(fetchMock)).toEqual([
+      ["GET", repo + "/issues/23", undefined],
+      ["GET", assigned(1), undefined],
+      ["GET", assigned(2), undefined],
+      ["GET", repo + "/issues/23", undefined],
+      ["POST", repo + "/issues/23/assignees", { assignees: ["learner"] }],
+      [
+        "POST",
+        repo + "/issues/23/comments",
+        {
+          body:
+            "Assigned to @learner. Please share your approach here before opening a PR.\n\n" +
+            replyFooter,
+        },
+      ],
+    ]);
+
+    for (const [, init] of fetchMock.mock.calls)
+      expect(init.headers.Authorization).toBe("Bearer test-token");
+  });
+
+  it("reports the status and path of a failed request without claiming success", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(open))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(Response.json(open))
+      .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      handleAssignment(event, githubApi("d1vyom/BreakLab", "test-token")),
+    ).rejects.toThrow("GitHub API returned HTTP 403 for /issues/23/assignees");
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

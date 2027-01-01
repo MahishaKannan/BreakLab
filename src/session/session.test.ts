@@ -4,7 +4,16 @@ import { afterEach, test, expect, vi } from "vitest";
 import { cart } from "../content";
 import { execute } from "../runner/engine";
 import { diagnose, checkTest, suite, review, replay } from "../grading/roles";
-import { load, save, editSource, useSession, fitsSource } from ".";
+import {
+  load,
+  save,
+  editSource,
+  useSavedProgress,
+  useSession,
+  fitsSource,
+  prefersPlainText,
+  savePlainText,
+} from ".";
 
 const actions = cart.fixtures.find((f) => f.id === "twice")!.actions;
 const valid = { actions, field: "cart.notebook", value: "2" };
@@ -139,6 +148,73 @@ test("saves independent traces, rejects corrupted records and offers older sourc
   localStorage.setItem(localStorage.key(0)!, "{");
   expect(load(cart).source).toBe(cart.original);
 });
+test("records without a draft preview marker load as Original and keep progress", () => {
+  const p = load(cart);
+  const older = {
+    ...p,
+    source: "draft",
+    traces: { ...p.traces, developer: actions },
+    earned: { ...p.earned, developer: true },
+  };
+  save(older);
+  const k = localStorage.key(0)!;
+  expect(JSON.parse(localStorage.getItem(k)!)).not.toHaveProperty(
+    "draftPreview",
+  );
+  expect(load(cart)).toEqual(older);
+  expect(load(cart).draftPreview).toBeUndefined();
+  // An unreadable marker falls back to Original without losing the draft.
+  localStorage.setItem(k, JSON.stringify({ ...older, draftPreview: "yes" }));
+  expect(load(cart)).toEqual(older);
+});
+test("a draft preview lasts until its source changes, whatever the developer credit", () => {
+  const s = renderHook(() => useSession(cart, "developer"));
+  act(() => s.result.current.update({ source: "first" }));
+  act(() =>
+    s.result.current.update({
+      traces: { ...s.result.current.progress.traces, developer: actions },
+      draftPreview: true,
+    }),
+  );
+  expect(load(cart)).toMatchObject({ source: "first", draftPreview: true });
+  expect(load(cart).earned.developer).toBe(false);
+  act(() =>
+    s.result.current.update({
+      earned: { ...s.result.current.progress.earned, developer: true },
+    }),
+  );
+  expect(load(cart).draftPreview).toBe(true);
+  act(() => s.result.current.update({ accepted: valid }));
+  expect(load(cart).earned.developer).toBe(false);
+  expect(load(cart).draftPreview).toBe(true);
+  act(() =>
+    s.result.current.update({
+      earned: { ...s.result.current.progress.earned, developer: true },
+    }),
+  );
+  act(() =>
+    s.result.current.update({
+      traces: { ...s.result.current.progress.traces, developer: actions },
+      draftPreview: undefined,
+    }),
+  );
+  expect(s.result.current.progress.draftPreview).toBeUndefined();
+  expect(load(cart)).toMatchObject({
+    source: "first",
+    accepted: valid,
+    earned: { developer: true },
+  });
+  expect(
+    JSON.parse(localStorage.getItem(localStorage.key(0)!)!),
+  ).not.toHaveProperty("draftPreview");
+  act(() => s.result.current.update({ draftPreview: true }));
+  act(() => s.result.current.update({ source: "second" }));
+  expect(s.result.current.progress.draftPreview).toBeUndefined();
+  s.unmount();
+  expect(load(cart).source).toBe("second");
+  expect(load(cart).draftPreview).toBeUndefined();
+  expect(load(cart).traces.developer).toEqual(actions);
+});
 test("debounces draft for 300 ms and flushes on page hide", () => {
   vi.useFakeTimers();
   const s = renderHook(() => useSession(cart, "developer"));
@@ -154,6 +230,63 @@ test("debounces draft for 300 ms and flushes on page hide", () => {
   expect(load(cart).source).toBe("second");
   s.unmount();
 });
+test("another role visit keeps a run active until the other session saves a draft", async () => {
+  vi.useFakeTimers();
+  const first = renderHook(() => useSession(cart, "developer"));
+  let run!: Promise<boolean | undefined>;
+  let runSignal!: AbortSignal;
+  let finish!: (value: boolean) => void;
+  act(() => {
+    run = first.result.current.operate((_, signal) => {
+      runSignal = signal;
+      return new Promise<boolean>((resolve) => {
+        finish = resolve;
+      });
+    });
+  });
+  vi.advanceTimersByTime(1);
+  const second = renderHook(() => useSession(cart, "tester"));
+  const storageChanged = () =>
+    window.dispatchEvent(new StorageEvent("storage", { key: localStorage.key(0) }));
+
+  act(storageChanged);
+  expect(first.result.current).toMatchObject({ status: "saved", busy: true });
+  expect(runSignal.aborted).toBe(false);
+  expect(load(cart).lastRole).toBe("tester");
+
+  act(() => {
+    second.result.current.update({ source: "other tab draft" });
+    vi.advanceTimersByTime(300);
+    storageChanged();
+  });
+  expect(first.result.current).toMatchObject({ status: "conflict", busy: false });
+  expect(runSignal.aborted).toBe(true);
+  finish(true);
+  await expect(run).resolves.toBeUndefined();
+});
+
+test("a pending draft save preserves a newer visit and still saves the draft", () => {
+  vi.useFakeTimers();
+  const first = renderHook(() => useSession(cart, "developer"));
+  act(() => first.result.current.update({ source: "pending draft" }));
+  act(() => vi.advanceTimersByTime(1));
+  const second = renderHook(() => useSession(cart, "reviewer"));
+  const { visited } = load(cart);
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: localStorage.key(0) }),
+    );
+    vi.advanceTimersByTime(299);
+  });
+  expect(first.result.current.status).toBe("saved");
+  expect(load(cart)).toMatchObject({
+    lastRole: "reviewer",
+    visited,
+    source: "pending draft",
+  });
+  second.unmount();
+});
+
 test("another tab cannot overwrite a draft without resolution", () => {
   const s = renderHook(() => useSession(cart, "developer"));
   act(() => s.result.current.update({ source: "mine" }));
@@ -269,6 +402,33 @@ test("blocked storage warns and retains in-session edits", () => {
   expect(load(cart).cause).toBe("restore");
   s.unmount();
 });
+test("saved progress re-renders only when its own keys change", () => {
+  let renders = 0;
+  const h = renderHook(() => {
+    renders++;
+    useSavedProgress([cart]);
+  });
+  const fire = (key: string | null) =>
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
+  localStorage.setItem("theme", "dark");
+  fire("theme");
+  expect(renders).toBe(1);
+  save({ ...load(cart), visited: 1 });
+  fire(localStorage.key(1));
+  expect(renders).toBe(2);
+  localStorage.clear();
+  fire(null);
+  expect(renders).toBe(3);
+  h.unmount();
+});
+test("saved progress tolerates blocked storage", () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new Error("blocked");
+  });
+  const h = renderHook(() => useSavedProgress([cart]));
+  act(() => void window.dispatchEvent(new StorageEvent("storage")));
+  h.unmount();
+});
 test("navigation flushes pending source before loading the new role", () => {
   const s = renderHook(
     (role: "developer" | "tester") => useSession(cart, role),
@@ -383,4 +543,137 @@ test("recovers from an oversized stored pending assertion independently", () => 
   expect(load(cart).accepted).toEqual(valid);
   expect(load(cart).source).toBe("draft");
   expect(load(cart).test.value).toBe("");
+});
+
+test("reset clears all revisions and stale draft for one lab", () => {
+  const p = load(cart);
+  save({ ...p, source: "draft1" });
+  const s = renderHook(() => useSession({ ...cart, revision: 2 }, "developer"));
+  expect(s.result.current.staleDraft).toBe("draft1");
+  act(() => s.result.current.reset());
+  expect(s.result.current.staleDraft).toBeNull();
+  expect(s.result.current.progress.source).toBe(cart.original);
+  const keys = Object.keys(localStorage).filter((k) =>
+    k.startsWith("breaklab:v1:" + cart.id + ":"),
+  );
+  expect(keys).toHaveLength(0);
+  s.unmount();
+  const s2 = renderHook(() => useSession(cart, "developer"));
+  expect(s2.result.current.staleDraft).toBeNull();
+  s2.unmount();
+});
+
+test("reset leaves a lab with a shared ID prefix untouched", () => {
+  const p = load(cart);
+  save({ ...p, source: "draft-cart" });
+  const otherId = cart.id + "-extra";
+  const otherLab = { ...cart, id: otherId, revision: 1 };
+  const p2 = load(otherLab);
+  save({ ...p2, source: "draft-other" });
+  const s = renderHook(() => useSession(cart, "developer"));
+  act(() => s.result.current.reset());
+  const cartKeys = Object.keys(localStorage).filter((k) =>
+    k.startsWith("breaklab:v1:" + cart.id + ":"),
+  );
+  expect(cartKeys).toHaveLength(0);
+  const otherKeys = Object.keys(localStorage).filter((k) =>
+    k.startsWith("breaklab:v1:" + otherId + ":"),
+  );
+  expect(otherKeys).toHaveLength(1);
+  s.unmount();
+});
+
+test("reset removes a retained conflict copy", () => {
+  const s = renderHook(() => useSession(cart, "developer"));
+  act(() => s.result.current.update({ source: "mine" }));
+  save({ ...load(cart), source: "theirs" });
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: localStorage.key(0) }),
+    );
+  });
+  expect(s.result.current.status).toBe("conflict");
+  s.unmount();
+  const retained = renderHook(() => useSession(cart, "developer"));
+  expect(retained.result.current.status).toBe("conflict");
+  expect(retained.result.current.progress.source).toBe("mine");
+  act(() => retained.result.current.reset());
+  expect(retained.result.current.status).not.toBe("conflict");
+  expect(retained.result.current.progress.source).toBe(cart.original);
+  expect(retained.result.current.staleDraft).toBeNull();
+  retained.unmount();
+  const s2 = renderHook(() => useSession(cart, "developer"));
+  expect(s2.result.current.status).not.toBe("conflict");
+  expect(s2.result.current.progress.source).toBe(cart.original);
+  s2.unmount();
+});
+
+test("reset cancels active work so late success cannot restore cleared progress", async () => {
+  const s = renderHook(() => useSession(cart, "developer"));
+  let finish!: (value: string) => void;
+  let run!: Promise<string | undefined>;
+  let signal!: AbortSignal;
+  act(() => {
+    run = s.result.current.operate(
+      (_, jobSignal) => {
+        signal = jobSignal;
+        return new Promise<string>((resolve) => {
+          finish = resolve;
+        });
+      },
+      (source, p) => ({ source: p.source + source }),
+    );
+  });
+  act(() => s.result.current.reset());
+  expect(signal.aborted).toBe(true);
+  expect(s.result.current.busy).toBe(false);
+  await act(async () => {
+    finish("-late");
+    expect(await run).toBeUndefined();
+  });
+  expect(s.result.current.progress.source).toBe(cart.original);
+  expect(load(cart).source).toBe(cart.original);
+  const keys = Object.keys(localStorage).filter((k) =>
+    k.startsWith("breaklab:v1:" + cart.id + ":"),
+  );
+  expect(keys).toHaveLength(0);
+  s.unmount();
+});
+
+test("editor preference defaults to code and ignores unknown values", () => {
+  expect(prefersPlainText()).toBe(false);
+  savePlainText(true);
+  expect(prefersPlainText()).toBe(true);
+  savePlainText(false);
+  expect(prefersPlainText()).toBe(false);
+  localStorage.setItem("breaklab:editor", "vim");
+  expect(prefersPlainText()).toBe(false);
+});
+test("blocked storage keeps the newest editor preference over the stored one", () => {
+  savePlainText(true);
+  const blocked = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("quota");
+    });
+  savePlainText(false);
+  expect(prefersPlainText()).toBe(false);
+  // A successful write drops the in-memory copy, so it cannot leak onward.
+  blocked.mockRestore();
+  savePlainText(false);
+  expect(localStorage.getItem("breaklab:editor")).toBe("code");
+});
+test("editor preference survives reset and never raises a tab conflict", () => {
+  savePlainText(true);
+  const s = renderHook(() => useSession(cart, "developer"));
+  act(() => s.result.current.update({ source: "mine" }));
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: "breaklab:editor" }),
+    );
+  });
+  expect(s.result.current.status).not.toBe("conflict");
+  act(() => s.result.current.reset());
+  expect(prefersPlainText()).toBe(true);
+  s.unmount();
 });

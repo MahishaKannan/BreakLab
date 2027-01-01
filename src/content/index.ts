@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Action, State, Json } from "../runner/engine";
 
-const id = z.string().regex(/^[a-z][a-z0-9-]{0,49}$/);
+export const id = z.string().regex(/^[a-z][a-z0-9-]{0,49}$/);
 const label = z.string().trim().min(1).max(120);
 const prose = z.string().trim().min(1).max(600);
 const source = z
@@ -36,6 +36,16 @@ const schema = z.strictObject({
     name: label,
     url: z.string().regex(/^https:\/\/github\.com\/[a-zA-Z0-9-]{1,39}$/),
   }),
+  credits: z
+    .array(
+      z.strictObject({
+        name: label,
+        url: z.string().regex(/^https:\/\/github\.com\/[a-zA-Z0-9-]{1,39}$/),
+        role: z.enum(["Co-author", "Reviewer", "Editor"]),
+      }),
+    )
+    .max(5)
+    .optional(),
   hints: z.array(prose).length(3),
   causes: z.array(choice).length(3),
   cause: id,
@@ -53,7 +63,7 @@ const schema = z.strictObject({
         z.strictObject({
           path: label,
           label,
-          format: z.enum(["quantity", "rupees", "first"]),
+          format: z.enum(["quantity", "rupees", "first", "count"]),
         }),
       )
       .min(1)
@@ -76,6 +86,19 @@ const schema = z.strictObject({
     )
     .min(2)
     .max(15),
+}).superRefine((lab, ctx) => {
+  const seen = new Set([lab.author.url.toLowerCase()]);
+  lab.credits?.forEach((credit, index) => {
+    const url = credit.url.toLowerCase();
+    if (seen.has(url)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["credits", index, "url"],
+        message: `Duplicate GitHub profile "${credit.url}"`,
+      });
+    }
+    seen.add(url);
+  });
 });
 export type Lab = z.infer<typeof schema>;
 
@@ -119,7 +142,7 @@ const actions = {
 const formats: Record<string, Record<string, string>> = {
   shop: { "cart.notebook": "quantity", "cart.pencil": "quantity" },
   receipt: { discount: "rupees" },
-  search: { results: "first" },
+  search: { results: "first", "results.length": "count" },
 };
 export function validateState(lab: Lab, state: State) {
   states[lab.view.kind].parse(state);
@@ -232,6 +255,14 @@ export function validateLab(input: unknown): Lab {
   unique(view.fields.map((f) => f.path));
   unique(target.fields);
   within(["view", "initial"], () => validateState(lab, view.initial));
+  if (view.kind === "search")
+    within(["view", "initial", "pending"], () =>
+      check(
+        Array.isArray(view.initial.pending) &&
+          view.initial.pending.length === 0,
+        "Initial pending requests cannot be delivered before the first search action",
+      ),
+    );
   view.controls.forEach((c, i) => {
     const previous = view.controls.slice(0, i);
     within(["view", "controls", i, "label"], () =>
@@ -273,6 +304,39 @@ export function validateLab(input: unknown): Lab {
   );
   const variants = ["original", ...candidates.map((c) => c.id)];
   unique([...variants, "reference"]);
+  const titleKey = (text: string) => text.replace(/\s+/g, " ").toLowerCase();
+  const candidateTitles = new Map<string, string>();
+  candidates.forEach((c, i) => {
+    const key = titleKey(c.title);
+    const match = candidateTitles.get(key);
+    within(["candidates", i, "title"], () => {
+      check(
+        !key.endsWith(" · reviewed"),
+        `Reserved candidate title suffix "${c.title}" (conflicts with " · Reviewed")`,
+      );
+      check(
+        !match,
+        `Duplicate candidate title "${c.title}" (matches "${match}")`,
+      );
+    });
+    candidateTitles.set(key, c.id);
+  });
+  const fixtureTitles = new Map<string, string>();
+  fixtures.forEach((f, i) => {
+    const key = titleKey(f.title);
+    const match = fixtureTitles.get(key);
+    within(["fixtures", i, "title"], () => {
+      check(
+        key !== "full suite",
+        `Reserved fixture title "${f.title}" (conflicts with "Full suite")`,
+      );
+      check(
+        !match,
+        `Duplicate fixture title "${f.title}" (matches "${match}")`,
+      );
+    });
+    fixtureTitles.set(key, f.id);
+  });
   fixtures.forEach((f, i) =>
     within(["fixtures", i], () => {
       validateActions(lab, f.actions);
@@ -292,6 +356,22 @@ export function validateLab(input: unknown): Lab {
         );
     }),
   );
+  fixtures.forEach((f, i) => {
+    for (let j = 0; j < i; j++) {
+      const other = fixtures[j];
+      if (!same(other.actions, f.actions)) continue;
+      const conflict = f.expected.findIndex(
+        (state, k) => !same(state, other.expected[k]),
+      );
+      if (conflict !== -1) {
+        within(["fixtures", i, "expected", conflict], () => {
+          throw new Error(
+            `Contradicts fixture "${other.id}" on identical actions at event ${conflict + 1} (fixture "${f.id}")`,
+          );
+        });
+      }
+    }
+  });
   check(
     fixtures.some(
       (f) => f.id === lab.example && f.outcomes.original !== "pass",

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/d1vyom/BreakLab/actions/workflows/checks.yml"><img alt="GitHub Actions checks on main" src="https://github.com/d1vyom/BreakLab/actions/workflows/checks.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/d1vyom/BreakLab/tree/v1.0.0"><img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-00695c"></a>
+  <a href="https://github.com/d1vyom/BreakLab/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/d1vyom/BreakLab?color=00695c"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-00695c"></a>
 </p>
 
@@ -13,7 +13,17 @@
   · <a href="#run-locally">Run locally</a>
   · <a href="#contribute">Contribute</a>
   · <a href="https://github.com/d1vyom/BreakLab/issues">Browse issues</a>
+  · <a href="https://chat.whatsapp.com/J1kCN1IrLVi64zhe4EKOyc">WhatsApp Group</a>
 </p>
+
+[![BreakLab role explorer with Detective selected](docs/assets/role-explorer.png)](https://breaklab-three.vercel.app/)
+
+<details>
+<summary>Mobile role explorer</summary>
+
+[![BreakLab on a phone with all four role choices and the Start investigating button visible](docs/assets/role-explorer-mobile.png)](https://breaklab-three.vercel.app/)
+
+</details>
 
 ## One bug, four roles
 
@@ -32,14 +42,28 @@ BreakLab lets you investigate realistic bugs in small, interactive apps. Start i
 
 ## Try a lab
 
+[Search the directory](https://breaklab-three.vercel.app/#/labs) by title, topic or author, or filter by difficulty. On the homepage, use the role buttons, arrow keys or a horizontal swipe on the artwork to choose your starting point.
+
+[![BreakLab lab directory with the Tester icon raised on the Coupon boundary card](docs/assets/lab-directory.png)](https://breaklab-three.vercel.app/#/labs)
+
 | Lab | The report | What you'll practice |
 | --- | --- | --- |
 | [Vanishing cart](https://breaklab-three.vercel.app/#/lab/vanishing-cart/detective) | Items disappear after a simulated reload. | State persistence and reproducible steps |
 | [Coupon boundary](https://breaklab-three.vercel.app/#/lab/coupon-boundary/tester) | SAVE10 fails on a basket worth exactly ₹500. | Boundary cases and rupees-to-paise conversion |
 | [Stale search](https://breaklab-three.vercel.app/#/lab/stale-search/reviewer) | An older response replaces results from a newer search. | Event ordering and request identity |
+| [The half-restored order](https://breaklab-three.vercel.app/#/lab/mixed-cart/detective) | A mixed cart loses one product after reload. | Testing combinations of products |
 | [The returning notebook](https://breaklab-three.vercel.app/#/lab/remove-cart/detective) | A notebook removed from the cart returns after a simulated reload. | Saving item removals and testing quantity changes |
+| [Cart at capacity](https://breaklab-three.vercel.app/#/lab/cart-capacity/detective) | Adding one more notebook at the limit wraps the count to zero. | Quantity limits and boundary checks |
 
 **Try the cart first.** Add a notebook twice, choose **Reload shop**, then read the last event in Evidence. Progress and drafts stay in your current browser profile so you can pick up where you left off.
+
+## Which reset should I use?
+
+| Action | When to use it | What stays |
+| --- | --- | --- |
+| Restart simulation | Clear the current role’s events and evidence to replay from scratch. Detective also returns to the first event. | Your draft, earned roles and other roles’ traces. |
+| Restore original | In Developer, confirm replacing your draft with the original function. Copy any edits you need first. | Saved action sequences and other roles. Restoring a changed draft clears Developer credit. |
+| Clear lab data | Confirm a fresh start for this lab. This removes drafts, traces and progress across its revisions and roles. | Other labs and the browser-wide Plain text editor preference. |
 
 ## Run locally
 
@@ -67,10 +91,11 @@ npm run test:e2e -- --workers=2
 
 Vitest checks the catalog, runs the lesson code against expected snapshots and tests grading and progress. To run just the cart audit, use `npm test -- src/content/catalog.test.ts -t "audit lab vanishing-cart$"`. All manifests must parse even when selecting one test.
 
-Playwright starts a development server and a fresh production preview on ports 5317 and 5318. It runs Chromium, Firefox and WebKit. Use `npm run preview` after a build to inspect the static site yourself.
+Playwright starts a development server on port `5317` and a fresh production preview on port `5318`. User-facing specs (cart, labs, Contribute, layout, accessibility, and release checks) run against the built preview on `5318` across Chromium, Firefox, and WebKit. Source-module specs (`tests/worker.spec.ts` and `tests/catalog.dev.spec.ts`) run against the Vite dev server on `5317` because they import `/src/...` directly. Use `npm run preview` after a build to inspect the static site yourself.
 
 ### Troubleshooting
 
+- **The release-guard preflight cannot run Bash.** Run `bash --version` in the same terminal as `npm test`. On Windows, run `where.exe bash` or `Get-Command bash -All | Format-Table Name,Source,CommandType` to identify the resolved executable. Install Git for Windows or enable WSL, add the working Bash executable to `PATH`, open a new terminal and repeat the check.
 - **A browser executable is missing.** Run `npx playwright install` again after dependency updates. On Linux use `npx playwright install --with-deps` for required system libraries.
 - **A test sees old content.** Stop other servers on 5317 and 5318 before running the browser suite.
 - **The JavaScript engine won't load.** Serve the app over HTTP locally or HTTPS in production. Check that the worker and WASM files load from the same origin. Opening `dist/index.html` directly will fail.
@@ -92,6 +117,8 @@ Reference answers ship with the site. BreakLab is designed for practice.
 The [Checks workflow](.github/workflows/checks.yml) runs on pull requests and pushes to main. Only a push to main that passes validation and all three browser jobs can advance the production branch. Vercel tracks that branch. Keep it reserved for the workflow. No Vercel access token is stored in GitHub.
 
 The deploy job checks [the live commit](https://breaklab-three.vercel.app/version.txt) before it reports success. If CI fails, fix the failing check and rerun it. If production has already advanced but the version is missing, check the Vercel build logs, redeploy that commit in Vercel if needed, then rerun the failed job. To roll back, revert the change on main through the same checks.
+
+After Vercel serves the verified commit, the workflow records it in [GitHub Deployments](https://github.com/d1vyom/BreakLab/deployments) with links to the live site and CI run.
 
 ## Contribute
 

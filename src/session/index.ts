@@ -32,6 +32,8 @@ const schema = z.strictObject({
   visited: z.int().nonnegative(),
   source: z.string().refine(fitsSource),
   traces: z.strictObject(byRole(trace)),
+  // Set only while the Developer trace previews the current source.
+  draftPreview: z.literal(true).optional().catch(undefined),
   hints: z.strictObject(byRole(z.int().min(0).max(3))),
   earned: z.strictObject(byRole(z.boolean())),
   event: z.int().min(0).max(20),
@@ -79,15 +81,48 @@ function read(k: string) {
     return null;
   }
 }
-export function save(progress: Progress): void {
-  const k = key(progress);
-  const raw = JSON.stringify(progress);
+
+function sameEvidence(before: string | null, after: string | null) {
+  if (before === after) return true;
+  if (before === null || after === null) return false;
+  try {
+    const evidence = (raw: string) => {
+      const record = JSON.parse(raw);
+      if (!record || typeof record !== "object" || Array.isArray(record))
+        throw new Error("Invalid progress record");
+      delete record.lastRole;
+      delete record.visited;
+      return record;
+    };
+    return same(evidence(before), evidence(after));
+  } catch {
+    return false;
+  }
+}
+// A tab gets no storage event for its own writes.
+const writeListeners = new Set<() => void>();
+const wrote = () => writeListeners.forEach((listener) => listener());
+export function onWrite(listener: () => void) {
+  writeListeners.add(listener);
+  return () => void writeListeners.delete(listener);
+}
+function write(k: string, raw: string) {
   try {
     localStorage.setItem(k, raw);
     fallback.delete(k);
   } catch {
     fallback.set(k, raw);
   }
+}
+export function save(progress: Progress): void {
+  write(key(progress), JSON.stringify(progress));
+  wrote();
+}
+// Outside every lab's prefix, so clearing lab data keeps the preference.
+const editorKey = "breaklab:editor";
+export const prefersPlainText = () => read(editorKey) === "plain";
+export function savePlainText(plain: boolean): void {
+  write(editorKey, plain ? "plain" : "code");
 }
 export function load(lab: Lab): Progress {
   try {
@@ -127,6 +162,17 @@ export function load(lab: Lab): Progress {
   }
 }
 
+function onStorage(change: () => void) {
+  window.addEventListener("storage", change);
+  return () => window.removeEventListener("storage", change);
+}
+// Comparing the saved text skips renders for unrelated keys.
+export function useSavedProgress(labs: Lab[]) {
+  useSyncExternalStore(onStorage, () =>
+    labs.map((lab) => read(key(lab))).join("\n"),
+  );
+}
+
 function previousDraft(lab: Lab) {
   try {
     const prefix = "breaklab:v1:" + lab.id + ":";
@@ -156,16 +202,28 @@ function previousDraft(lab: Lab) {
   return null;
 }
 
+export const SOURCE_LIMIT_BYTES = 16384;
+
+export function sourceByteLength(source: string) {
+  return new TextEncoder().encode(source).length;
+}
+
 export function fitsSource(source: string) {
   return (
-    source.length <= 16384 && new TextEncoder().encode(source).length <= 16384
+    source.length <= SOURCE_LIMIT_BYTES &&
+    sourceByteLength(source) <= SOURCE_LIMIT_BYTES
   );
 }
 
 export function editSource(p: Progress, source: string): Progress {
   return source === p.source
     ? p
-    : { ...p, source, earned: { ...p.earned, developer: false } };
+    : {
+        ...p,
+        source,
+        draftPreview: undefined,
+        earned: { ...p.earned, developer: false },
+      };
 }
 
 // Keep unresolved edits local to this tab until the learner chooses a version.
@@ -201,10 +259,18 @@ function controller(lab: Lab, role: Role) {
   function flush() {
     clearTimeout(timer);
     if (state.status !== "saving") return;
-    if (read(k) !== baseline) return conflict();
-    save(state.progress);
-    baseline = JSON.stringify(state.progress);
-    publish({ status: fallback.has(k) ? "session-only" : "saved" });
+    const stored = read(k);
+    if (!sameEvidence(baseline, stored)) return conflict();
+    let progress = state.progress;
+    if (stored !== baseline) {
+      const { lastRole, visited } = load(lab);
+      // A delayed draft save can finish after a more recent visit.
+      if (visited > progress.visited)
+        progress = { ...progress, lastRole, visited };
+    }
+    save(progress);
+    baseline = JSON.stringify(progress);
+    publish({ progress, status: fallback.has(k) ? "session-only" : "saved" });
   }
   function update(patch: Partial<Progress>) {
     stop();
@@ -235,7 +301,10 @@ function controller(lab: Lab, role: Role) {
     update({ hints: { ...hints, [role]: hints[role] + 1 } });
   }
   function external(event: StorageEvent) {
-    if ((event.key === k || event.key === null) && read(k) !== baseline)
+    if (
+      (event.key === k || event.key === null) &&
+      !sameEvidence(baseline, read(k))
+    )
       conflict();
   }
   function resolve(choice: "reload" | "keep") {
@@ -249,7 +318,31 @@ function controller(lab: Lab, role: Role) {
     }
   }
   function reset() {
-    update(fresh(lab));
+    stop();
+    const prefix = "breaklab:v1:" + lab.id + ":";
+    let storageModified = true;
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(prefix)) keysToRemove.push(k);
+      }
+      for (const k of keysToRemove) localStorage.removeItem(k);
+    } catch {
+      storageModified = false;
+    }
+    for (const k of [...fallback.keys()]) {
+      if (k.startsWith(prefix)) fallback.delete(k);
+    }
+    wrote();
+    conflicts.delete(key(lab));
+    baseline = null;
+    const freshProgress = fresh(lab);
+    publish({
+      progress: freshProgress,
+      staleDraft: null,
+      status: storageModified ? "saved" : "session-only",
+    });
   }
   async function operate<T>(
     work: (p: Progress, signal: AbortSignal) => Promise<T>,

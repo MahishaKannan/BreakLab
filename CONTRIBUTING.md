@@ -2,6 +2,8 @@
 
 Start with the [workshop](https://breaklab-three.vercel.app/) and [local setup](README.md#run-locally). Follow our [code of conduct](CODE_OF_CONDUCT.md) and use the [security channel](SECURITY.md) for sensitive reports.
 
+[Join the WhatsApp group](https://chat.whatsapp.com/J1kCN1IrLVi64zhe4EKOyc) for discussion and guidance.
+
 ## Pick one problem
 
 To give up an open issue, post `/unassign` on its own and wait for confirmation. This frees your slot and leaves any other assignees in place. It also works if a maintainer assigned you or the issue lacks the `self-assign` label.
@@ -20,19 +22,95 @@ These are example scopes. Check availability on GitHub.
 | JavaScript | Design a cart variant that restores only one product | Include a mixed cart counterexample and a passing control |
 | Platform | Propose another declarative control | Agree on a schema, keyboard behavior and invalid-input tests before implementation |
 
+Assignment queue and manual assignment
+
+The GitHub Actions workflow serializes assignment requests using `concurrency: group: breaklab-issue-assignment, queue: max`. Only one request processes at a time. When two people post `/assign` on the same issue, they wait in the queue and are handled sequentially.
+
+Before assigning, the worker rechecks the issue state in `src/tooling/assign-issue.ts:99`:
+```
+const latest = unavailable(await api.getIssue(number), login);
+```
+This ensures a maintainer's change is not overwritten while the worker counted assigned issues.
+
+If the assignment fails (GitHub returns `false`), the reply says: "GitHub could not assign you to this issue. Please ask a maintainer for help." It does not name the current assignee; check the issue's Assignees list on GitHub to see who is assigned. Re-running `/assign` is not a verification step: it is a separate request that assigns the requester when the issue has no assignee and carries the `self-assign` label, after the current assignee finishes or is unassigned.
+
+A maintainer can manually assign a contributor to an issue without the contributor losing their place. The contributor should not `/unassign` themselves just because a maintainer assigned them. Do not promise a specific queue delay — the concurrency group serializes requests but timing varies. Do not run live automation tests on contributors; the `/assign`/`/unassign` workflow is for automated processing of those commands.
+
 Start with one issue you can take through review. Assignments depend on issue availability and maintainer review capacity. Ask for help on the issue thread with the step that blocked you or open a draft PR for early feedback. The maintainer aims to respond within two working days. If you need to pause, leave a short handoff so someone else can continue.
+
+## Trace a failed browser check
+
+Open the failing job in **Checks** and expand the Playwright step. For example, in
+[the WebKit failure on #188](https://github.com/d1vyom/BreakLab/actions/runs/52475140934/job/162336268146),
+the job was `browser (webkit)`. The failure line started with
+`[webkit] › tests/cart.spec.ts:340:1`. The brackets identify the exact project
+within the job. The line number points to the test declaration, while the stack
+trace points to the failing assertion at line 384.
+
+After [setting up the local checks](README.md#check-your-changes), reproduce
+that case on the failing commit (`bbfb3d4`):
+
+```sh
+npm run test:e2e -- --project=webkit tests/cart.spec.ts:340
+```
+
+In your PR, link the job and include the commit, project, test name, failed
+expectation and local rerun result. Here the running status disappeared after
+the attempted Hint click. If the test passes locally, report that too and
+include the CI error instead of claiming a reproduction.
 
 ## Author a lesson
 
-Copy [vanishing-cart](labs/vanishing-cart) to a new folder under `labs/`. Use a unique lowercase ID starting with a letter and containing only letters, digits and hyphens, at most 50 characters. The catalog discovers folders automatically. Keep examples original, fictional and suitable for distribution under the [MIT license](LICENSE). Get permission before including anyone's public name and GitHub profile.
+Start from any shipped lab with the view kind you need (`shop`, `receipt` or `search`). This copies [vanishing-cart](labs/vanishing-cart) to `labs/my-lab`:
+
+```sh
+npm run new-lab -- my-lab --from vanishing-cart
+```
+
+Use a unique lowercase ID starting with a letter and containing only letters, digits and hyphens, at most 50 characters. The command never changes an existing folder. The catalog discovers folders automatically.
+
+The copy has your ID, revision 1 and patches named `patch-1`, `patch-2` and so on. It passes the audit, but it still teaches the bug of the lab you copied. Before you propose it as an original lab:
+
+1. Replace every `TODO` in `manifest.json`: title, report, author and debrief. `npm test` fails while one is left.
+2. Write your own concept, difficulty, hints, causes and reasons there. Point `cause`, `target` and `example` at your bug.
+3. Put your bug in `original.js` and its repair in `reference.js`. Adjust the initial state, fields and controls in `view.json`.
+4. Replace the patch files and describe each patch in `candidates.json`.
+5. Replace the cases in `fixtures.json`, with the full state after every action and an outcome for the original and every patch.
+6. Add the lab to the browser tests that know every lab: `tests/library-links.spec.ts`, `tests/debrief.spec.ts` and the number of labs in `tests/home.spec.ts`.
+
+Keep examples original, fictional and suitable for distribution under the [MIT license](LICENSE). Get permission before including anyone's public name and GitHub profile.
+
+### Optional additional credits
+
+`manifest.json` keeps one primary `author` and can add up to five additional people in an optional `credits` array. Leave `credits` out for single-author lessons. Each entry uses only these fields:
+
+| Field | Rule |
+| --- | --- |
+| `name` | Display name, 1–120 characters after trimming. Rendered as plain text. |
+| `url` | GitHub profile URL in the form `https://github.com/<username>`, with 1–39 letters, digits or hyphens. Other hosts, insecure URLs and extra path segments are rejected. |
+| `role` | One of `"Co-author"`, `"Reviewer"` or `"Editor"`. |
+
+For example:
+
+```json
+"credits": [
+  {
+    "name": "Riya Sen",
+    "url": "https://github.com/riya-sen",
+    "role": "Reviewer"
+  }
+]
+```
+
+The primary `author` stays separate and remains the only credit on Library cards. The Debrief shows the primary author and every additional credit, with role, name and profile link, before and after completion. Credit URLs must be unique, including against the primary `author`; repeated profiles, unknown roles, invalid URLs and more than five entries fail catalog validation. BreakLab links only to the validated profile URL and does not fetch remote profiles or store emails. Get each person's permission before publishing their name, profile URL and role, and update or remove their credit if they ask.
 
 ### How the cart fits together
 
-1. [manifest.json](labs/vanishing-cart/manifest.json) names the folder ID, revision, report, difficulty, author and debrief. Write three hints from symptom to logic and three possible causes with one correct ID. The cart targets `reload` and the visible quantity fields. Its example points to the fixture `twice`. Increment the revision when changes invalidate saved evidence.
+1. [manifest.json](labs/vanishing-cart/manifest.json) names the folder ID, revision, report, difficulty, author, optional additional credits and debrief. Write three hints from symptom to logic and three possible causes with one correct ID. The cart targets `reload` and the visible quantity fields. Its example points to the fixture `twice`. Increment the revision when changes invalidate saved evidence.
 2. [view.json](labs/vanishing-cart/view.json) supplies an initial state, actions and visible fields. Reuse a supported kind (`shop`, `receipt` or `search`) and its [registered shapes](src/content/index.ts). Search deliveries use pending IDs. Keep custom controls out of lesson data.
 3. [original.js](labs/vanishing-cart/original.js) contains a deliberate logic bug. [reference.js](labs/vanishing-cart/reference.js) repairs it. Each file defines a synchronous `function step(state, action)` and returns the complete next JSON state. Use deterministic code without imports, timers, network access or shared state. Keep each source within 16 KiB.
-4. [candidates.json](labs/vanishing-cart/candidates.json) pairs each patch ID with its verdict, reason ID and teaching point. Each of the one to six candidates needs a matching source file, such as [seed.js](labs/vanishing-cart/seed.js). This patch restores one notebook regardless of what was saved.
-5. [fixtures.json](labs/vanishing-cart/fixtures.json) contains 2–15 cases with 1–20 actions each. Hand-write the full expected state after every action. Provide outcomes for the original and every candidate. Use `"pass"` for full agreement or record the first mismatch with its one-based step, field path and actual wrong value.
+4. [candidates.json](labs/vanishing-cart/candidates.json) pairs each patch ID with its verdict, reason ID and teaching point. Each of the one to six candidates needs a matching source file, such as [seed.js](labs/vanishing-cart/seed.js). This patch restores one notebook regardless of what was saved. Give every candidate a unique `title` (case-insensitive after trimming and collapsing repeated whitespace) and do not end it with `" · Reviewed"`, which the Reviewer dropdown appends after a patch is reviewed.
+5. [fixtures.json](labs/vanishing-cart/fixtures.json) contains 2–15 cases with 1–20 actions each. Hand-write the full expected state after every action. Provide outcomes for the original and every candidate. Use `"pass"` for full agreement or record the first mismatch with its one-based step, field path and actual wrong value. Give every fixture a unique `title` (case-insensitive after trimming and collapsing repeated whitespace) and do not name a case `"Full suite"` (same comparison), which is reserved for the Reviewer dropdown option that runs all fixtures.
 
 Shop views can opt into single-unit removal with a control such as `{"label":"Remove pencil","action":{"type":"remove","sku":"pencil"}}`. Use `notebook` or `pencil` and declare each control separately. At zero, leave both cart and saved quantities unchanged. Otherwise decrement only the chosen quantity and save the updated cart. See [remove-cart](labs/remove-cart) for a reload example and a two-unit counterexample.
 
@@ -47,6 +125,62 @@ For example, adding two notebooks then reloading should leave two in both the vi
 
 Include an example that visibly reproduces the symptom, a control where the original works, and a counterexample for every rejected patch. An approved patch must pass every step. Exceptions and invalid states cannot serve as evidence.
 
+
+### Fixture event numbers and failure paths
+
+In [stale-search/fixtures.json](labs/stale-search/fixtures.json), the `reverse` case searches for `ca` and `cat`, delivers request 2, then delivers request 1. Its first three snapshots match the reference. At event 4 (the fourth action), the original incorrectly overwrites the newer result with the older one. The expected snapshot at `expected[3]` is:
+
+```json
+{ "query": "cat", "latest": 2, "pending": [], "results": ["cat #2"] }
+```
+
+The shipped `outcomes.original` is:
+
+```json
+{ "step": 4, "path": "results", "value": ["ca #1"] }
+```
+
+Keep a full expected state after **every** action, not just the changed field. The audit finds the first snapshot that differs from the expected state; `step` is its one-based event number (`expected[step - 1]`). The declaration's `value` is the actual incorrect value at that path, not the expected value. Dot-separated paths can address nested properties and zero-based array indices. For example, `results.0` would identify the same mismatch with the scalar value `"ca #1"` instead of the entire array. Choose a path present in both snapshots; if an element exists only on one side, use the containing array instead.
+
+A passing control such as the shipped `normal` case delivers each request before starting the next search. Its original outcome is `"pass"`, which means every snapshot matches, not just the final one.
+
+### Hidden snapshot mismatches versus visible symptoms
+
+The lab audit in [src/grading/index.ts](src/grading/index.ts) compares fixture `outcomes` against full state snapshots, including fields learners do not see directly in the app. For the manifest `target` check on the `example` case and for Detective grading, [src/grading/index.ts](src/grading/index.ts) and [src/grading/roles.ts](src/grading/roles.ts) call `observe(lab, state)` and compare only the fields declared under `fields` in `view.json`.
+
+When a bug writes a wrong hidden value before an observable field changes, record those two moments separately:
+
+- In `fixtures.json`, `outcomes` records the first full-snapshot mismatch, even when it happens in a hidden field such as `saved`.
+- In `manifest.json`, `target.action` and `target.fields` record the action type and the observable field paths where at least one listed field must differ when the `observe(lab, state)` outputs first diverge on the `example` case. Detective expects that visible event (along with the matching `cause`).
+
+In [remove-cart/view.json](labs/remove-cart/view.json), only `cart.notebook` and `cart.pencil` are declared observable fields; `saved` stays hidden from `observe`. The lab's `example` case, `notebook` in [remove-cart/fixtures.json](labs/remove-cart/fixtures.json), runs four actions: add notebook (event 1), add pencil (event 2), remove notebook (event 3), and reload shop (event 4).
+
+| Event | Action | Observable fields (`cart.notebook`, `cart.pencil`) | Full snapshot (`original.js` vs `expected`) |
+| --- | --- | --- | --- |
+| 3 | `remove` (`notebook`) | `0`, `1` (matches expected) | First mismatch: `saved.notebook` is `1`, expected `0` |
+| 4 | `reload` | `1`, `1` (`cart.notebook` differs, expected `0`) | First visible mismatch: `cart.notebook` is `1`, expected `0` |
+
+After event 3 (`remove`), `original.js` returns:
+
+```json
+{ "cart": { "notebook": 0, "pencil": 1 }, "saved": { "notebook": 1, "pencil": 1 } }
+```
+
+The expected snapshot at `expected[2]` is:
+
+```json
+{ "cart": { "notebook": 0, "pencil": 1 }, "saved": { "notebook": 0, "pencil": 1 } }
+```
+
+Because `saved.notebook` diverges first at event 3, `outcomes.original` records `{ "step": 3, "path": "saved.notebook", "value": 1 }`. Recording event 4 there fails the audit because the full snapshots already differed at event 3.
+
+After event 4 (`reload`), `original.js` copies the stale `saved` state back into `cart`:
+
+```json
+{ "cart": { "notebook": 1, "pencil": 1 }, "saved": { "notebook": 1, "pencil": 1 } }
+```
+
+Because `cart.notebook` first differs from `expected[3]` at event 4, [remove-cart/manifest.json](labs/remove-cart/manifest.json) sets `"target": { "action": "reload", "fields": ["cart.notebook", "cart.pencil"] }`. Detective checks for that first observable difference and accepts event 4 (`reload`). Setting `target.action` to `"remove"` fails the audit on the `example` case because no declared field differs at event 3.
 
 ### Receipt and search authoring shapes
 
@@ -92,6 +226,21 @@ State fields for a receipt lab:
 
 In `step`, a `subtotal` or `code` action updates that field and resets `discount` to `0`, so a stale discount never survives a change. An `apply` action grants 10% only when `code` is `SAVE10` and `subtotal >= 50000`. The boundary is inclusive: exactly ₹500 qualifies, which is why the fixture case `boundary` expects a `discount` of `5000`, while `below` at `49900` expects `0`. Keep that comparison in `step`, and cover both sides of the boundary in `fixtures.json`.
 
+#### Translating fixture discounts into Tester assertions
+
+Receipt fixture discounts are stored as integer paise, while the Tester's **Discount** field accepts values in rupees.
+
+To convert a fixture discount into the Tester input, divide the paise value by 100.
+
+For example:
+- `5010` paise = ₹50.10, so enter `50.10` in the Tester.
+- `5000` paise = ₹50.00, so enter `50.00` in the Tester.
+- `0` paise = ₹0.00, so enter `0`.
+
+The Tester accepts decimal numeric input without the ₹ symbol. Do not enter the paise value directly.
+
+For the coupon boundary test, use the ₹500 case (`50000` paise subtotal) to verify the inclusive threshold and expected ₹50 discount. The ₹501 case (`50100` paise subtotal) is a passing control: it should produce a ₹50.10 discount, but does not distinguish an inclusive comparison from a strict comparison.
+
 #### Search shape (`kind: "search"`)
 
 A search lab shows search buttons, a clear button, and the first result. There is no typed query input. This is the shipped [stale-search](labs/stale-search/view.json) view, with each control on one line:
@@ -119,17 +268,45 @@ State fields for a search lab:
 | `query` | string | Query set by the most recent `search` action, or `""` after `clear`. There is no typed input. |
 | `latest` | number or `null` | ID of the most recent search request, from 1 to 20, or `null` before any search and after `clear`. |
 | `pending` | array | Requests still in flight, as `{ "id": 1, "query": "ca" }` entries with unique IDs from 1 to 20. Pending requests generate delivery controls such as `{ "type": "deliver", "id": 1 }`. |
-| `results` | array | Result strings for the latest delivered request. The `fields` entry observes them with `path: "results"` and `format: "first"`. |
+| `results` | array | Result strings for the latest delivered request. The `fields` entry observes the first one with `path: "results"` and `format: "first"`, and how many there are with `path: "results.length"` and `format: "count"`. |
+
+The initial search state must have an empty `pending` array. Delivery controls are generated by replaying actions, so every pending request must be created by a `search` action before it can be delivered.
 
 In `step`, a `search` action sets `query` to the action's `query`, sets `latest` to the action's `id`, appends a `{ "id": ..., "query": ... }` entry to `pending`, and resets `results` to `[]`. View search controls omit `id` because the catalog generates the next sequential ID at runtime, but fixture search actions must carry explicit sequential IDs, for example `{ "type": "search", "id": 1, "query": "ca" }`. Pending requests generate delivery controls such as `{ "type": "deliver", "id": 1 }`. A `deliver` action removes the matching pending entry and only writes `results` when its ID matches `latest`, so a late response for an older query is ignored. A `clear` action resets `query`, `latest` and `results` but leaves `pending` intact, so pending requests remain deliverable after clearing and a late delivery still cannot bring results back. The fixture cases `reverse` and `cleared` cover both sequences.
+
+The count field is optional. Add it when a bug repeats or drops results after the first one, which the first result cannot show:
+
+```json
+{ "path": "results.length", "label": "Number of results", "format": "count" }
+```
+
+Testers enter a whole number for it, including `0`. A blank answer means "no result" only for the `first` field.
 
 #### Checklist for receipt and search labs
 
 1. Set `kind` to `receipt` or `search` in `view.json` and copy the state shape from the shipped lab of that kind.
-2. Declare each read-only observation under `fields` with a `path`, a `label` and a `format` of `quantity`, `rupees` or `first`. Do not add `title`, `initialState`, `valueField` or control `id` keys.
+2. Declare each read-only observation under `fields` with a `path`, a `label` and a `format` of `quantity`, `rupees`, `first` or `count`. Do not add `title`, `initialState`, `valueField` or control `id` keys.
 3. Declare every button under `controls` with a `label` and an `action` object, use the same action objects in `fixtures.json`, and handle every action type in `step` in `original.js`, `reference.js` and each candidate.
 4. Keep money in integer paise, reset `discount` when the subtotal or code changes, and give fixture search actions explicit sequential IDs while leaving `id` out of view search controls.
 5. Run the catalog validation and the lab tests before opening the pull request, and include the full state after each action in your evidence.
+
+
+### Choose a canonical fixture
+
+The `example` field in `manifest.json` names one fixture in `fixtures.json`. Developer and Reviewer replay its actions with **Load example**. Before choosing it:
+
+- [ ] It shows the reported symptom: the original fails and the reference matches every step.
+- [ ] Every action can be performed with the ordinary simulation controls, so a Detective can reproduce it without Load example.
+- [ ] In the Detective role, performing the sequence by hand shows the unexpected behavior at the recorded step.
+- [ ] It is as short as possible while still showing the bug.
+
+For example, [cart-capacity](labs/cart-capacity) uses `capacity`: add a notebook twice. The first Add reaches 20, and the second wraps the count to 0 in the original.
+
+```json
+"example": "capacity"
+```
+
+Other fixtures can stay in the suite without being the example. `pencil` also catches a patch that counts both products toward one limit, and `remove-add` is a control that the original passes.
 
 ### Validate and submit
 
@@ -142,7 +319,7 @@ npm test -- src/content/catalog.test.ts -t "audit lab vanishing-cart$"
 A broken lesson stops the run with the file and field to fix. For example, `"format": "euros"` in the first field of `view.json` reports:
 
 ```text
-labs/vanishing-cart/view.json: fields[0].format: Invalid option: expected one of "quantity"|"rupees"|"first"
+labs/vanishing-cart/view.json: fields[0].format: Invalid option: expected one of "quantity"|"rupees"|"first"|"count"
 ```
 
 Positions count from zero, so `fields[0]` is the first field. Search for the wrong value, correct it and run the audit again.
@@ -167,11 +344,36 @@ To see which fixtures distinguish each patch from the reference, run the local r
 npm run report -- coupon-boundary
 ```
 
-The command runs the same bounded QuickJS audit before printing the table. Each cell shows `pass` or the first mismatching event, counted from 1. For example, `below` and `change` catch the `lower` patch at events 2 and 5. They share a pass/fail pattern even though the events differ. These groups are informational. A patch with `none` under distinguishing fixtures matches the reference on every fixture.
+The command runs the same bounded QuickJS audit before printing the table. The list above the table shows the expected Reviewer verdict for each patch, taken from `approve` in `candidates.json`. Each cell shows `pass` or the first mismatching event, counted from 1. For example, `below` and `change` catch the `lower` patch at events 2 and 5. They share a pass/fail pattern even though the events differ. These groups are informational. A patch with `none` under distinguishing fixtures matches the reference on every fixture.
 
 An unknown ID, invalid lesson, reference mismatch or execution error stops the report with a nonzero exit status. All folders must parse during catalog discovery.
 
+For scripts, pass `--json` (before or after the lab ID) after the same audit:
+
+```sh
+npm run --silent report -- coupon-boundary --json
+```
+
+JSON fields:
+
+- `labId`: lab ID string
+- `variants`: ordered variant names (`["original", "reference", ...candidateIds]`)
+- `expectedVerdicts`: map of candidate ID to `"approve"` or `"request-changes"`
+- `fixtures`: array of `{ id, results }`, where `results` maps each variant name to `"pass"` or `{ "failStep": number }`
+- `distinguishingFixtures`: map of candidate ID to fixture IDs that fail on that patch
+- `identicalPatternGroups`: arrays of fixture IDs that share the same pass/fail pattern across all variants
+
+On an unknown ID, unknown flag, or failed audit, the CLI writes the error message to stderr, emits nothing to stdout, and exits nonzero.
+
 For behavior changes, first agree on the expected result and write a regression test. Watch it fail for the intended reason, make the smallest repair, then refactor and run [all checks](README.md#check-your-changes). Play all four roles from direct links and check the debrief. Verify keyboard navigation and a narrow viewport for UI work.
+
+The production promotion guard tests read and execute the shell steps from `.github/workflows/checks.yml` with mocked `gh`, `curl` and `sleep` commands. They are offline and fast, but require Bash on `PATH` (`Git Bash` supplies it on Windows). They do not use credentials, real branches, or network requests.
+
+If the release-guard suite reports a Bash preflight failure, run `bash --version`
+from the same terminal used for `npm test`. On Windows, `where.exe bash` shows
+every executable PowerShell resolves; `Get-Command bash -All` also lists Bash
+entries with their source. Install Git for Windows or enable WSL, ensure the
+working executable is on `PATH`, open a new terminal and repeat `bash --version`.
 
 Fork the repository, branch from current `main` and submit one focused PR to `d1vyom/BreakLab:main`. Link the issue, include test results and disclose checks you skipped. Keep dependency and workflow changes separate. Never include tokens or private data.
 
